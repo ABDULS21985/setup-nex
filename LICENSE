@@ -1,0 +1,41 @@
+NEX ENGINE PROPRIETARY SOFTWARE LICENSE
+
+Copyright (c) 2026 Veynd Nex. All Rights Reserved.
+
+NOTICE: All source code, binaries, documentation, user interfaces, designs,
+and related materials in this repository ("Software") are the confidential and
+proprietary intellectual property of Veynd Nex ("Licensor").
+
+1. Reservation of Rights.
+   Except as expressly authorized in a separate written agreement executed by
+   Veynd Nex (such as an End User License Agreement, Enterprise Subscription
+   Agreement, or Commercial License), no person or entity may copy, reproduce,
+   modify, adapt, distribute, publish, sublicense, resell, reverse engineer,
+   decompile, or use any portion of the Software, in whole or in part, for any
+   purpose.
+
+2. No Implied License.
+   Access to this repository or its compiled binaries does not grant any
+   license, right, or interest in any copyright, patent, trademark, or trade
+   secret of Veynd Nex.
+
+3. Third-Party Open-Source Components.
+   The Software incorporates certain third-party open-source libraries and
+   components (including containerd, compose-go, BuildKit, Cilium eBPF, OPA,
+   Sigstore, SPIFFE, and HashiCorp Raft) that remain subject to their
+   respective open-source licenses. Full attribution, license notices, and
+   applicable source offers are provided in NOTICE and THIRD_PARTY_NOTICES.md.
+   Nothing in this License restricts rights granted to you under those
+   third-party licenses with respect to the unmodified third-party components.
+
+4. Trademarks.
+   "Nex Engine", "Veynd Nex", and associated logos are trademarks of Veynd Nex.
+   All other trademarks mentioned in documentation or compatibility layers
+   belong to their respective owners.
+
+5. Disclaimer.
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+For commercial licensing or enterprise inquiries, contact: legal@veyndnex.com

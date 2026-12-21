@@ -1,0 +1,111 @@
+name: "Setup Nex Engine"
+author: "Veynd Nex"
+description: "Install the Nex Engine CLI (nex) and optional daemon (nexd) on Linux, macOS, and Windows runners with SHA-256 verification."
+
+branding:
+  icon: "box"
+  color: "blue"
+
+inputs:
+  version:
+    description: "Version of Nex Engine to install (e.g., '0.9.0-beta.1' or 'latest')."
+    required: false
+    default: "latest"
+  base-url:
+    description: "Base download URL for Nex Engine release artifacts."
+    required: false
+    default: "https://veyndnex.com/downloads"
+  verify-checksum:
+    description: "Verify SHA-256 checksum against checksums.txt before installing."
+    required: false
+    default: "true"
+  start-daemon:
+    description: "Start the Nex Engine daemon (nexd) in the background on Linux runners."
+    required: false
+    default: "false"
+  daemon-socket:
+    description: "Unix domain socket path for the Nex Engine daemon (nexd)."
+    required: false
+    default: "/run/nex/nexd.sock"
+  add-to-path:
+    description: "Add the installed Nex Engine bin directory to GITHUB_PATH."
+    required: false
+    default: "true"
+
+outputs:
+  version:
+    description: "Resolved Nex Engine version that was installed."
+    value: ${{ steps.install-unix.outputs.version || steps.install-windows.outputs.version }}
+  nex-path:
+    description: "Full path to the installed nex CLI binary."
+    value: ${{ steps.install-unix.outputs.nex-path || steps.install-windows.outputs.nex-path }}
+  nexd-path:
+    description: "Full path to the installed nexd daemon binary (empty if not present)."
+    value: ${{ steps.install-unix.outputs.nexd-path || steps.install-windows.outputs.nexd-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Nex Engine (Linux / macOS)
+      id: install-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        NEX_VERSION: ${{ inputs.version }}
+        BASE_URL: ${{ inputs.base-url }}
+        VERIFY_CHECKSUM: ${{ inputs.verify-checksum }}
+        ADD_TO_PATH: ${{ inputs.add-to-path }}
+      run: bash "${{ github.action_path }}/scripts/install.sh"
+
+    - name: Install Nex Engine (Windows)
+      id: install-windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        NEX_VERSION: ${{ inputs.version }}
+        BASE_URL: ${{ inputs.base-url }}
+        VERIFY_CHECKSUM: ${{ inputs.verify-checksum }}
+        ADD_TO_PATH: ${{ inputs.add-to-path }}
+      run: '& "${{ github.action_path }}/scripts/install.ps1"'
+
+    - name: Start Nex Engine daemon (Linux)
+      id: start-daemon
+      if: inputs.start-daemon == 'true' && runner.os == 'Linux'
+      shell: bash
+      env:
+        NEXD_PATH: ${{ steps.install-unix.outputs.nexd-path }}
+        DAEMON_SOCKET: ${{ inputs.daemon-socket }}
+      run: |
+        set -euo pipefail
+        if [[ -z "${NEXD_PATH}" || ! -x "${NEXD_PATH}" ]]; then
+          echo "::error::start-daemon is true, but nexd binary was not found at '${NEXD_PATH}'."
+          exit 1
+        fi
+
+        SOCKET_DIR="$(dirname "${DAEMON_SOCKET}")"
+        if ! mkdir -p "${SOCKET_DIR}" 2>/dev/null; then
+          sudo mkdir -p "${SOCKET_DIR}"
+          sudo chown "$(id -u):$(id -g)" "${SOCKET_DIR}"
+        fi
+
+        LOG_FILE="${RUNNER_TEMP:-/tmp}/nexd.log"
+        echo "Starting nexd (${NEXD_PATH}) on socket ${DAEMON_SOCKET}..."
+        nohup "${NEXD_PATH}" --socket "${DAEMON_SOCKET}" >"${LOG_FILE}" 2>&1 &
+        NEXD_PID=$!
+
+        for _ in $(seq 1 50); do
+          if [[ -S "${DAEMON_SOCKET}" ]]; then
+            echo "nexd is listening on ${DAEMON_SOCKET} (pid ${NEXD_PID})."
+            exit 0
+          fi
+          if ! kill -0 "${NEXD_PID}" 2>/dev/null; then
+            echo "::error::nexd exited prematurely. Log output:"
+            cat "${LOG_FILE}" || true
+            exit 1
+          fi
+          sleep 0.2
+        done
+
+        echo "::error::Timed out waiting for nexd socket ${DAEMON_SOCKET}. Log output:"
+        cat "${LOG_FILE}" || true
+        exit 1
