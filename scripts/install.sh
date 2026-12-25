@@ -96,37 +96,48 @@ if [[ -z "${NEX_VERSION}" || "${NEX_VERSION}" == "latest" ]]; then
   log "Resolving latest version from ${RELEASE_URL}/latest.json..."
   if curl -fsSL "${RELEASE_URL}/latest.json" -o "${LATEST_JSON}" 2>/dev/null; then
     RESOLVED_VERSION="$(parse_latest_version "${LATEST_JSON}")"
+    while [[ "${RESOLVED_VERSION}" == v* ]]; do
+      RESOLVED_VERSION="${RESOLVED_VERSION#v}"
+    done
   fi
   if [[ -z "${RESOLVED_VERSION}" ]]; then
     log "Warning: could not fetch or parse latest.json; falling back to ${FALLBACK_VERSION}."
     RESOLVED_VERSION="${FALLBACK_VERSION}"
   fi
 else
-  RESOLVED_VERSION="${NEX_VERSION#v}"
-  RELEASE_URL="${BASE_URL}/${RESOLVED_VERSION}"
+  RESOLVED_VERSION="${NEX_VERSION}"
+  while [[ "${RESOLVED_VERSION}" == v* ]]; do
+    RESOLVED_VERSION="${RESOLVED_VERSION#v}"
+  done
+  if [[ -z "${RESOLVED_VERSION}" ]]; then
+    err "Invalid NEX_VERSION='${NEX_VERSION}'."
+    exit 1
+  fi
+  RELEASE_URL="${BASE_URL}/v${RESOLVED_VERSION}"
 fi
 
-# Try canonical veyndnex.com archive naming first, then GoReleaser (.goreleaser.yaml)
-# naming (nex-engine_<os>_<arch>.tar.gz) and GitHub Releases fallback.
+# Try GoReleaser archive naming (nex-engine_<os>_<arch>.tar.gz) first, then legacy
+# versioned archive naming (nex-<version>-<os>-<arch>.tar.gz).
 CANDIDATE_NAMES=(
-  "nex-${RESOLVED_VERSION}-${OS}-${ARCH}.tar.gz"
   "nex-engine_${OS}_${ARCH}.tar.gz"
+  "nex-${RESOLVED_VERSION}-${OS}-${ARCH}.tar.gz"
 )
 CANDIDATE_BASES=("${RELEASE_URL}")
 if [[ "${RELEASE_URL}" == "${BASE_URL}/latest" ]]; then
+  CANDIDATE_BASES+=("${BASE_URL}/v${RESOLVED_VERSION}" "${BASE_URL}/${RESOLVED_VERSION}")
+else
   CANDIDATE_BASES+=("${BASE_URL}/${RESOLVED_VERSION}")
-fi
-if [[ "${BASE_URL}" == "https://veyndnex.com/downloads" ]]; then
-  CANDIDATE_BASES+=("https://github.com/ABDULS21985/nex/releases/download/v${RESOLVED_VERSION}")
 fi
 
 ARCHIVE_NAME=""
 ARCHIVE_PATH=""
 DOWNLOADED_BASE=""
+TRIED_URLS=()
 for base in "${CANDIDATE_BASES[@]}"; do
   for candidate in "${CANDIDATE_NAMES[@]}"; do
     candidate_url="${base}/${candidate}"
     candidate_path="${TMP_DIR}/${candidate}"
+    TRIED_URLS+=("${candidate_url}")
     log "Downloading ${candidate_url}..."
     if curl -fsSL "${candidate_url}" -o "${candidate_path}" 2>/dev/null; then
       ARCHIVE_NAME="${candidate}"
@@ -138,7 +149,7 @@ for base in "${CANDIDATE_BASES[@]}"; do
 done
 
 if [[ -z "${ARCHIVE_NAME}" || ! -f "${ARCHIVE_PATH}" ]]; then
-  err "Failed to download Nex Engine archive for ${OS}/${ARCH} (tried nex-${RESOLVED_VERSION}-${OS}-${ARCH}.tar.gz and nex-engine_${OS}_${ARCH}.tar.gz)."
+  err "Failed to download Nex Engine archive for ${OS}/${ARCH} (tried: ${TRIED_URLS[*]})."
   exit 1
 fi
 RELEASE_URL="${DOWNLOADED_BASE}"

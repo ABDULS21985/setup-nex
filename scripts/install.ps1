@@ -27,7 +27,7 @@ try {
         try {
             $LatestMeta = Invoke-RestMethod -Uri $LatestUrl -UseBasicParsing
             if ($LatestMeta -and $LatestMeta.version) {
-                $ResolvedVersion = [string]$LatestMeta.version
+                $ResolvedVersion = ([string]$LatestMeta.version).Trim().TrimStart("v")
             }
         } catch {
             Write-Log "Warning: could not fetch or parse latest.json; falling back to $FallbackVersion."
@@ -36,28 +36,33 @@ try {
             $ResolvedVersion = $FallbackVersion
         }
     } else {
-        $ResolvedVersion = $NexVersion.TrimStart("v")
-        $ReleaseUrl = "$BaseUrl/$ResolvedVersion"
+        $ResolvedVersion = $NexVersion.Trim().TrimStart("v")
+        if ([string]::IsNullOrWhiteSpace($ResolvedVersion)) {
+            throw "Invalid NEX_VERSION='$NexVersion'."
+        }
+        $ReleaseUrl = "$BaseUrl/v$ResolvedVersion"
     }
 
     $CandidateNames = @(
-        "nex-$ResolvedVersion-windows-amd64.zip",
-        "nex-engine_windows_amd64.zip"
+        "nex-engine_windows_amd64.zip",
+        "nex-$ResolvedVersion-windows-amd64.zip"
     )
     $CandidateBases = @($ReleaseUrl)
     if ($ReleaseUrl -eq "$BaseUrl/latest") {
+        $CandidateBases += "$BaseUrl/v$ResolvedVersion"
         $CandidateBases += "$BaseUrl/$ResolvedVersion"
-    }
-    if ($BaseUrl -eq "https://veyndnex.com/downloads") {
-        $CandidateBases += "https://github.com/ABDULS21985/nex/releases/download/v$ResolvedVersion"
+    } else {
+        $CandidateBases += "$BaseUrl/$ResolvedVersion"
     }
 
     $ArchiveName = $null
     $ArchivePath = $null
+    $TriedUrls = @()
     foreach ($Base in $CandidateBases) {
         foreach ($Candidate in $CandidateNames) {
             $CandidateUrl = "$Base/$Candidate"
             $CandidatePath = Join-Path $TmpDir $Candidate
+            $TriedUrls += $CandidateUrl
             Write-Log "Downloading $CandidateUrl..."
             try {
                 Invoke-WebRequest -Uri $CandidateUrl -OutFile $CandidatePath -UseBasicParsing
@@ -72,7 +77,7 @@ try {
         if ($ArchiveName) { break }
     }
     if (-not $ArchiveName) {
-        throw "Failed to download Nex Engine Windows archive (tried $($CandidateNames -join ', '))."
+        throw "Failed to download Nex Engine Windows archive (tried: $($TriedUrls -join ', '))."
     }
 
     if ($VerifyChecksum -eq "true") {

@@ -182,5 +182,116 @@ if [[ -e "${TAMPER_CACHE}/nex/${VERSION}/bin/nex" ]]; then
 fi
 
 pass "Tampered checksum rejected with exit code ${TAMPER_RC} (fail-closed verified)"
+
+# 5. Regression test: latest.json returning leading 'v' (e.g. "v0.9.0-beta.1")
+echo "==> Step 5: Regression test for latest.json leading-'v' version..."
+echo "${SHA256}  ${ARCHIVE_NAME}" > "${SERVE_DIR}/latest/checksums.txt"
+cat > "${SERVE_DIR}/latest/latest.json" <<EOF
+{"version": "v${VERSION}"}
+EOF
+
+V_TOOL_CACHE="${WORK_DIR}/v_tool_cache"
+V_GH_PATH="${WORK_DIR}/v_github_path"
+V_GH_OUT="${WORK_DIR}/v_github_output"
+V_LOG="${WORK_DIR}/v_install.log"
+mkdir -p "${V_TOOL_CACHE}"
+: > "${V_GH_PATH}"
+: > "${V_GH_OUT}"
+
+RUNNER_TOOL_CACHE="${V_TOOL_CACHE}" \
+GITHUB_PATH="${V_GH_PATH}" \
+GITHUB_OUTPUT="${V_GH_OUT}" \
+BASE_URL="http://127.0.0.1:${PORT}" \
+NEX_VERSION="latest" \
+VERIFY_CHECKSUM="true" \
+ADD_TO_PATH="true" \
+bash "${INSTALL_SH}" >"${V_LOG}" 2>&1
+
+V_EXPECTED_BIN_DIR="${V_TOOL_CACHE}/nex/${VERSION}/bin"
+V_EXPECTED_NEX="${V_EXPECTED_BIN_DIR}/nex"
+V_EXPECTED_NEXD="${V_EXPECTED_BIN_DIR}/nexd"
+
+[[ -x "${V_EXPECTED_NEX}" ]] || fail "Expected executable ${V_EXPECTED_NEX} not found"
+[[ -x "${V_EXPECTED_NEXD}" ]] || fail "Expected executable ${V_EXPECTED_NEXD} not found"
+[[ ! -e "${V_TOOL_CACHE}/nex/v${VERSION}" ]] || fail "Install path must not retain leading 'v': ${V_TOOL_CACHE}/nex/v${VERSION}"
+
+grep -Fxq "${V_EXPECTED_BIN_DIR}" "${V_GH_PATH}" || fail "GITHUB_PATH missing ${V_EXPECTED_BIN_DIR}"
+grep -Fxq "version=${VERSION}" "${V_GH_OUT}" || fail "GITHUB_OUTPUT missing unprefixed version=${VERSION}"
+grep -Fxq "nex-path=${V_EXPECTED_NEX}" "${V_GH_OUT}" || fail "GITHUB_OUTPUT missing nex-path=${V_EXPECTED_NEX}"
+grep -Fxq "nexd-path=${V_EXPECTED_NEXD}" "${V_GH_OUT}" || fail "GITHUB_OUTPUT missing nexd-path=${V_EXPECTED_NEXD}"
+
+if grep -q "vv${VERSION}" "${V_LOG}"; then
+  fail "Install log contained double-v version string vv${VERSION}!"
+fi
+if grep -q "github.com/ABDULS21985/nex" "${V_LOG}"; then
+  fail "Install log referenced private GitHub fallback URL!"
+fi
+
+pass "latest.json leading-'v' stripped cleanly (version=${VERSION}, no v-prefixed path, no vv/private fallback)"
+
+# 6. Regression test: pinned v-prefixed version against /v<version>/ release dir & GoReleaser archive name
+echo "==> Step 6: Testing pinned NEX_VERSION=v${VERSION} against /v${VERSION}/..."
+GORELEASER_ARCHIVE="nex-engine_${OS}_${ARCH}.tar.gz"
+mkdir -p "${SERVE_DIR}/v${VERSION}"
+tar -czf "${SERVE_DIR}/v${VERSION}/${GORELEASER_ARCHIVE}" -C "${STAGE_DIR}" nex nexd
+if command -v sha256sum >/dev/null 2>&1; then
+  G_SHA256="$(sha256sum "${SERVE_DIR}/v${VERSION}/${GORELEASER_ARCHIVE}" | awk '{print $1}')"
+else
+  G_SHA256="$(shasum -a 256 "${SERVE_DIR}/v${VERSION}/${GORELEASER_ARCHIVE}" | awk '{print $1}')"
+fi
+echo "${G_SHA256}  ${GORELEASER_ARCHIVE}" > "${SERVE_DIR}/v${VERSION}/checksums.txt"
+
+P_TOOL_CACHE="${WORK_DIR}/p_tool_cache"
+P_GH_OUT="${WORK_DIR}/p_github_output"
+P_LOG="${WORK_DIR}/p_install.log"
+mkdir -p "${P_TOOL_CACHE}"
+: > "${P_GH_OUT}"
+
+RUNNER_TOOL_CACHE="${P_TOOL_CACHE}" \
+GITHUB_OUTPUT="${P_GH_OUT}" \
+BASE_URL="http://127.0.0.1:${PORT}" \
+NEX_VERSION="v${VERSION}" \
+VERIFY_CHECKSUM="true" \
+ADD_TO_PATH="false" \
+bash "${INSTALL_SH}" >"${P_LOG}" 2>&1
+
+[[ -x "${P_TOOL_CACHE}/nex/${VERSION}/bin/nex" ]] || fail "Pinned install missing ${P_TOOL_CACHE}/nex/${VERSION}/bin/nex"
+grep -Fxq "version=${VERSION}" "${P_GH_OUT}" || fail "Pinned GITHUB_OUTPUT missing unprefixed version=${VERSION}"
+if grep -q "vv${VERSION}" "${P_LOG}"; then
+  fail "Pinned install log contained double-v version string vv${VERSION}!"
+fi
+if grep -q "github.com/ABDULS21985/nex" "${P_LOG}"; then
+  fail "Pinned install log referenced private GitHub fallback URL!"
+fi
+
+pass "Pinned NEX_VERSION=v${VERSION} resolved /v${VERSION}/${GORELEASER_ARCHIVE} cleanly"
+
+# 7. Missing release fails cleanly without referencing vv... or private repo
+echo "==> Step 7: Verifying missing release fails cleanly without private/vv fallback..."
+M_TOOL_CACHE="${WORK_DIR}/m_tool_cache"
+M_LOG="${WORK_DIR}/m_install.log"
+mkdir -p "${M_TOOL_CACHE}"
+
+set +e
+RUNNER_TOOL_CACHE="${M_TOOL_CACHE}" \
+BASE_URL="http://127.0.0.1:${PORT}" \
+NEX_VERSION="v9.9.9-nonexistent" \
+VERIFY_CHECKSUM="true" \
+ADD_TO_PATH="false" \
+bash "${INSTALL_SH}" >"${M_LOG}" 2>&1
+M_RC=$?
+set -e
+
+if [[ "${M_RC}" -eq 0 ]]; then
+  fail "install.sh unexpectedly succeeded for nonexistent version!"
+fi
+if grep -q "vv9.9.9-nonexistent" "${M_LOG}"; then
+  fail "Missing-release log contained double-v!"
+fi
+if grep -q "github.com/ABDULS21985/nex" "${M_LOG}"; then
+  fail "Missing-release log referenced private GitHub repo!"
+fi
+
+pass "Missing release failed cleanly (exit ${M_RC}) with no vv/private fallback"
 echo ""
 echo "All setup-nex smoke tests passed!"
