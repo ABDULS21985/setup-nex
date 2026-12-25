@@ -4,8 +4,14 @@ set -euo pipefail
 NEX_VERSION="${NEX_VERSION:-latest}"
 BASE_URL="${BASE_URL:-https://veyndnex.com/downloads}"
 BASE_URL="${BASE_URL%/}"
+PINNED_SHA256="${PINNED_SHA256:-}"
 VERIFY_CHECKSUM="${VERIFY_CHECKSUM:-true}"
+VERIFY_COSIGN="${VERIFY_COSIGN:-true}"
+CACHE_BUILDKIT="${CACHE_BUILDKIT:-true}"
+NEX_NAMESPACE="${NEX_NAMESPACE:-ci}"
 ADD_TO_PATH="${ADD_TO_PATH:-true}"
+COSIGN_OIDC_ISSUER="${COSIGN_OIDC_ISSUER:-https://token.actions.githubusercontent.com}"
+COSIGN_IDENTITY_REGEXP="${COSIGN_IDENTITY_REGEXP:-^https://github\\.com/(veyndnex/nex-engine|nex-engine/nex)/\\.github/workflows/release\\.yml@}"
 FALLBACK_VERSION="0.9.0-beta.1"
 
 log() {
@@ -154,7 +160,25 @@ if [[ -z "${ARCHIVE_NAME}" || ! -f "${ARCHIVE_PATH}" ]]; then
 fi
 RELEASE_URL="${DOWNLOADED_BASE}"
 
-if [[ "$(to_lower "${VERIFY_CHECKSUM}")" == "true" ]]; then
+PINNED_SHA256="$(printf '%s' "${PINNED_SHA256}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+if [[ -n "${PINNED_SHA256}" && ! "${PINNED_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+  err "Invalid PINNED_SHA256='${PINNED_SHA256}' (expected 64 hexadecimal characters)."
+  exit 1
+fi
+
+ACTUAL_HASH=""
+CHECKSUMS_PATH=""
+
+if [[ -n "${PINNED_SHA256}" ]]; then
+  ACTUAL_HASH="$(to_lower "$(compute_sha256 "${ARCHIVE_PATH}")")"
+  if [[ "${ACTUAL_HASH}" != "${PINNED_SHA256}" ]]; then
+    err "Pinned SHA-256 checksum mismatch for ${ARCHIVE_NAME}!"
+    err "  Expected (pinned): ${PINNED_SHA256}"
+    err "  Actual:            ${ACTUAL_HASH}"
+    exit 1
+  fi
+  log "Pinned SHA-256 checksum verified (${ACTUAL_HASH})."
+elif [[ "$(to_lower "${VERIFY_CHECKSUM}")" == "true" ]]; then
   CHECKSUMS_URL="${RELEASE_URL}/checksums.txt"
   CHECKSUMS_PATH="${TMP_DIR}/checksums.txt"
   log "Downloading checksums from ${CHECKSUMS_URL}..."
@@ -193,6 +217,43 @@ else
   log "Skipping SHA-256 checksum verification (verify-checksum=${VERIFY_CHECKSUM})."
 fi
 
+if [[ "$(to_lower "${VERIFY_COSIGN}")" == "true" ]]; then
+  if command -v cosign >/dev/null 2>&1; then
+    ARCHIVE_BUNDLE_URL="${RELEASE_URL}/${ARCHIVE_NAME}.sigstore.json"
+    ARCHIVE_BUNDLE_PATH="${TMP_DIR}/${ARCHIVE_NAME}.sigstore.json"
+    CHECKSUMS_BUNDLE_URL="${RELEASE_URL}/checksums.txt.sigstore.json"
+    CHECKSUMS_BUNDLE_PATH="${TMP_DIR}/checksums.txt.sigstore.json"
+
+    if curl -fsSL "${ARCHIVE_BUNDLE_URL}" -o "${ARCHIVE_BUNDLE_PATH}" 2>/dev/null; then
+      log "Verifying Sigstore/Cosign bundle for ${ARCHIVE_NAME}..."
+      if ! cosign verify-blob \
+        --bundle "${ARCHIVE_BUNDLE_PATH}" \
+        --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP}" \
+        --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
+        "${ARCHIVE_PATH}"; then
+        err "Cosign signature verification failed for ${ARCHIVE_NAME}!"
+        exit 1
+      fi
+      log "Cosign signature verified for ${ARCHIVE_NAME}."
+    elif [[ -n "${CHECKSUMS_PATH}" && -f "${CHECKSUMS_PATH}" ]] && curl -fsSL "${CHECKSUMS_BUNDLE_URL}" -o "${CHECKSUMS_BUNDLE_PATH}" 2>/dev/null; then
+      log "Verifying Sigstore/Cosign bundle for checksums.txt..."
+      if ! cosign verify-blob \
+        --bundle "${CHECKSUMS_BUNDLE_PATH}" \
+        --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP}" \
+        --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
+        "${CHECKSUMS_PATH}"; then
+        err "Cosign signature verification failed for checksums.txt!"
+        exit 1
+      fi
+      log "Cosign signature verified for checksums.txt."
+    else
+      log "Warning: verify-cosign=true, but no .sigstore.json bundle was found at ${RELEASE_URL}; continuing with SHA-256 verification."
+    fi
+  else
+    log "Note: verify-cosign=true, but cosign is not installed on this runner; continuing with SHA-256 verification."
+  fi
+fi
+
 EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "${EXTRACT_DIR}"
 tar -xzf "${ARCHIVE_PATH}" -C "${EXTRACT_DIR}"
@@ -219,6 +280,20 @@ if [[ -n "${FOUND_NEXD}" ]]; then
   chmod +x "${NEXD_PATH}"
 fi
 
+BUILDKIT_CACHE_DIR=""
+if [[ "$(to_lower "${CACHE_BUILDKIT}")" == "true" ]]; then
+  BUILDKIT_CACHE_DIR="${NEX_BUILDKIT_CACHE_DIR:-${RUNNER_TEMP:-${HOME}/.cache}/nex-buildkit}"
+  mkdir -p "${BUILDKIT_CACHE_DIR}"
+  if [[ -n "${GITHUB_ENV:-}" ]]; then
+    echo "NEX_BUILDKIT_CACHE_DIR=${BUILDKIT_CACHE_DIR}" >> "${GITHUB_ENV}"
+  fi
+  log "Configured BuildKit cache directory: ${BUILDKIT_CACHE_DIR}"
+fi
+
+if [[ -n "${NEX_NAMESPACE}" && -n "${GITHUB_ENV:-}" ]]; then
+  echo "NEX_NAMESPACE=${NEX_NAMESPACE}" >> "${GITHUB_ENV}"
+fi
+
 if [[ "$(to_lower "${ADD_TO_PATH}")" == "true" && -n "${GITHUB_PATH:-}" ]]; then
   echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
   log "Added ${INSTALL_DIR} to GITHUB_PATH."
@@ -227,8 +302,10 @@ fi
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {
     echo "version=${RESOLVED_VERSION}"
+    echo "nex-version=${RESOLVED_VERSION}"
     echo "nex-path=${NEX_PATH}"
     echo "nexd-path=${NEXD_PATH}"
+    echo "buildkit-cache-dir=${BUILDKIT_CACHE_DIR}"
   } >> "${GITHUB_OUTPUT}"
 fi
 

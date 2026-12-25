@@ -1,6 +1,6 @@
 name: "Setup Nex Engine"
 author: "Veynd Nex"
-description: "Install the Nex Engine CLI (nex) and optional daemon (nexd) on Linux, macOS, and Windows runners with SHA-256 verification."
+description: "Install the Nex Engine CLI (nex) and daemon (nexd) with SHA-256 + Cosign verification, optional Docker socket compatibility, and BuildKit caching."
 
 branding:
   icon: "box"
@@ -15,14 +15,34 @@ inputs:
     description: "Base download URL for Nex Engine release artifacts."
     required: false
     default: "https://veyndnex.com/downloads"
+  sha256:
+    description: "Optional pinned SHA-256 digest (64 hex chars) for the downloaded archive. Fails closed on mismatch."
+    required: false
+    default: ""
   verify-checksum:
     description: "Verify SHA-256 checksum against checksums.txt before installing."
+    required: false
+    default: "true"
+  verify-cosign:
+    description: "Verify Sigstore/Cosign keyless signature bundle (*.sigstore.json) when cosign and bundle are available. Fails closed on invalid signature."
+    required: false
+    default: "true"
+  docker-sock:
+    description: "Expose a Docker Engine compatibility socket when starting nexd ('true' uses /var/run/docker.sock, or pass an explicit Unix socket path; 'false' disables)."
+    required: false
+    default: "false"
+  cache-buildkit:
+    description: "Configure and export NEX_BUILDKIT_CACHE_DIR (and buildkit-cache-dir output) for BuildKit layer caching."
     required: false
     default: "true"
   start-daemon:
     description: "Start the Nex Engine daemon (nexd) in the background on Linux runners."
     required: false
-    default: "false"
+    default: "true"
+  namespace:
+    description: "Default tenant isolation namespace passed to nexd (--default-namespace) and exported as NEX_NAMESPACE."
+    required: false
+    default: "ci"
   daemon-socket:
     description: "Unix domain socket path for the Nex Engine daemon (nexd)."
     required: false
@@ -36,12 +56,21 @@ outputs:
   version:
     description: "Resolved Nex Engine version that was installed."
     value: ${{ steps.install-unix.outputs.version || steps.install-windows.outputs.version }}
+  nex-version:
+    description: "Resolved Nex Engine version that was installed (alias of version)."
+    value: ${{ steps.install-unix.outputs.nex-version || steps.install-unix.outputs.version || steps.install-windows.outputs.version }}
   nex-path:
     description: "Full path to the installed nex CLI binary."
     value: ${{ steps.install-unix.outputs.nex-path || steps.install-windows.outputs.nex-path }}
   nexd-path:
     description: "Full path to the installed nexd daemon binary (empty if not present)."
     value: ${{ steps.install-unix.outputs.nexd-path || steps.install-windows.outputs.nexd-path }}
+  socket-path:
+    description: "Unix domain socket path where nexd is listening (empty if daemon was not started)."
+    value: ${{ steps.start-daemon.outputs.socket-path }}
+  buildkit-cache-dir:
+    description: "Configured BuildKit cache directory path (empty if cache-buildkit is 'false')."
+    value: ${{ steps.install-unix.outputs.buildkit-cache-dir || steps.buildkit-cache-windows.outputs.buildkit-cache-dir }}
 
 runs:
   using: "composite"
@@ -53,7 +82,11 @@ runs:
       env:
         NEX_VERSION: ${{ inputs.version }}
         BASE_URL: ${{ inputs.base-url }}
+        PINNED_SHA256: ${{ inputs.sha256 }}
         VERIFY_CHECKSUM: ${{ inputs.verify-checksum }}
+        VERIFY_COSIGN: ${{ inputs.verify-cosign }}
+        CACHE_BUILDKIT: ${{ inputs.cache-buildkit }}
+        NEX_NAMESPACE: ${{ inputs.namespace }}
         ADD_TO_PATH: ${{ inputs.add-to-path }}
       run: bash "${{ github.action_path }}/scripts/install.sh"
 
@@ -68,6 +101,21 @@ runs:
         ADD_TO_PATH: ${{ inputs.add-to-path }}
       run: '& "${{ github.action_path }}/scripts/install.ps1"'
 
+    - name: Configure BuildKit cache directory (Windows)
+      id: buildkit-cache-windows
+      if: runner.os == 'Windows' && inputs.cache-buildkit == 'true'
+      shell: pwsh
+      env:
+        NEX_NAMESPACE: ${{ inputs.namespace }}
+      run: |
+        $cacheDir = Join-Path $env:RUNNER_TEMP "nex-buildkit"
+        New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+        "NEX_BUILDKIT_CACHE_DIR=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        if ($env:NEX_NAMESPACE) {
+          "NEX_NAMESPACE=$env:NEX_NAMESPACE" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+        "buildkit-cache-dir=$cacheDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
     - name: Start Nex Engine daemon (Linux)
       id: start-daemon
       if: inputs.start-daemon == 'true' && runner.os == 'Linux'
@@ -75,6 +123,8 @@ runs:
       env:
         NEXD_PATH: ${{ steps.install-unix.outputs.nexd-path }}
         DAEMON_SOCKET: ${{ inputs.daemon-socket }}
+        DOCKER_SOCK: ${{ inputs.docker-sock }}
+        NEX_NAMESPACE: ${{ inputs.namespace }}
       run: |
         set -euo pipefail
         if [[ -z "${NEXD_PATH}" || ! -x "${NEXD_PATH}" ]]; then
@@ -88,14 +138,32 @@ runs:
           sudo chown "$(id -u):$(id -g)" "${SOCKET_DIR}"
         fi
 
+        NEXD_ARGS=(--socket "${DAEMON_SOCKET}")
+        if [[ -n "${NEX_NAMESPACE}" ]]; then
+          NEXD_ARGS+=(--default-namespace "${NEX_NAMESPACE}")
+        fi
+
+        DOCKER_SOCK_LOWER="$(printf '%s' "${DOCKER_SOCK}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "${DOCKER_SOCK_LOWER}" == "true" ]]; then
+          NEXD_ARGS+=(--docker-socket /var/run/docker.sock)
+        elif [[ -n "${DOCKER_SOCK}" && "${DOCKER_SOCK_LOWER}" != "false" ]]; then
+          NEXD_ARGS+=(--docker-socket "${DOCKER_SOCK}")
+        fi
+
         LOG_FILE="${RUNNER_TEMP:-/tmp}/nexd.log"
-        echo "Starting nexd (${NEXD_PATH}) on socket ${DAEMON_SOCKET}..."
-        nohup "${NEXD_PATH}" --socket "${DAEMON_SOCKET}" >"${LOG_FILE}" 2>&1 &
+        echo "Starting nexd (${NEXD_PATH}) with args: ${NEXD_ARGS[*]}..."
+        nohup "${NEXD_PATH}" "${NEXD_ARGS[@]}" >"${LOG_FILE}" 2>&1 &
         NEXD_PID=$!
 
         for _ in $(seq 1 50); do
           if [[ -S "${DAEMON_SOCKET}" ]]; then
             echo "nexd is listening on ${DAEMON_SOCKET} (pid ${NEXD_PID})."
+            if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+              echo "socket-path=${DAEMON_SOCKET}" >> "${GITHUB_OUTPUT}"
+            fi
+            if [[ -n "${GITHUB_ENV:-}" ]]; then
+              echo "NEX_SOCKET=${DAEMON_SOCKET}" >> "${GITHUB_ENV}"
+            fi
             exit 0
           fi
           if ! kill -0 "${NEXD_PID}" 2>/dev/null; then

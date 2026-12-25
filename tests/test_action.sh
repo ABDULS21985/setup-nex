@@ -32,11 +32,33 @@ assert data.get("name") == "Setup Nex Engine", f"Unexpected name: {data.get('nam
 assert data.get("author") == "Veynd Nex", f"Unexpected author: {data.get('author')}"
 assert data.get("branding") == {"icon": "box", "color": "blue"}, f"Unexpected branding: {data.get('branding')}"
 
-for inp in ("version", "base-url", "verify-checksum", "start-daemon", "daemon-socket", "add-to-path"):
+for inp in (
+    "version",
+    "base-url",
+    "sha256",
+    "verify-checksum",
+    "verify-cosign",
+    "docker-sock",
+    "cache-buildkit",
+    "start-daemon",
+    "namespace",
+    "daemon-socket",
+    "add-to-path",
+):
     assert inp in data.get("inputs", {}), f"Missing input: {inp}"
 
-for out in ("version", "nex-path", "nexd-path"):
+assert str(data["inputs"]["start-daemon"]["default"]).lower() == "true", "start-daemon default must be 'true'"
+assert str(data["inputs"]["verify-cosign"]["default"]).lower() == "true", "verify-cosign default must be 'true'"
+assert str(data["inputs"]["cache-buildkit"]["default"]).lower() == "true", "cache-buildkit default must be 'true'"
+assert str(data["inputs"]["docker-sock"]["default"]).lower() == "false", "docker-sock default must be 'false'"
+assert str(data["inputs"]["namespace"]["default"]) == "ci", "namespace default must be 'ci'"
+
+for out in ("version", "nex-version", "nex-path", "nexd-path", "socket-path", "buildkit-cache-dir"):
     assert out in data.get("outputs", {}), f"Missing output: {out}"
+
+assert "@v4" not in raw and "@main" not in raw, "action.yml must not reference unpinned @v4 or @main actions"
+assert "--docker-socket" in raw, "action.yml must pass --docker-socket when docker-sock is enabled"
+assert "--default-namespace" in raw, "action.yml must pass --default-namespace when namespace is configured"
 
 assert data.get("runs", {}).get("using") == "composite", "runs.using must be 'composite'"
 steps = data.get("runs", {}).get("steps", [])
@@ -127,13 +149,18 @@ echo "==> Step 3: Running scripts/install.sh against mock server..."
 TOOL_CACHE="${WORK_DIR}/tool_cache"
 GH_PATH="${WORK_DIR}/github_path"
 GH_OUT="${WORK_DIR}/github_output"
-mkdir -p "${TOOL_CACHE}"
+GH_ENV="${WORK_DIR}/github_env"
+RUNNER_TMP="${WORK_DIR}/runner_tmp"
+mkdir -p "${TOOL_CACHE}" "${RUNNER_TMP}"
 : > "${GH_PATH}"
 : > "${GH_OUT}"
+: > "${GH_ENV}"
 
 RUNNER_TOOL_CACHE="${TOOL_CACHE}" \
+RUNNER_TEMP="${RUNNER_TMP}" \
 GITHUB_PATH="${GH_PATH}" \
 GITHUB_OUTPUT="${GH_OUT}" \
+GITHUB_ENV="${GH_ENV}" \
 BASE_URL="http://127.0.0.1:${PORT}" \
 NEX_VERSION="latest" \
 VERIFY_CHECKSUM="true" \
@@ -143,19 +170,25 @@ bash "${INSTALL_SH}"
 EXPECTED_BIN_DIR="${TOOL_CACHE}/nex/${VERSION}/bin"
 EXPECTED_NEX="${EXPECTED_BIN_DIR}/nex"
 EXPECTED_NEXD="${EXPECTED_BIN_DIR}/nexd"
+EXPECTED_CACHE_DIR="${RUNNER_TMP}/nex-buildkit"
 
 [[ -x "${EXPECTED_NEX}" ]] || fail "Expected executable ${EXPECTED_NEX} not found"
 [[ -x "${EXPECTED_NEXD}" ]] || fail "Expected executable ${EXPECTED_NEXD} not found"
+[[ -d "${EXPECTED_CACHE_DIR}" ]] || fail "Expected BuildKit cache dir ${EXPECTED_CACHE_DIR} not created"
 
 NEX_VER_OUT="$("${EXPECTED_NEX}" --version)"
 [[ "${NEX_VER_OUT}" == *"${VERSION}"* ]] || fail "Unexpected nex --version output: ${NEX_VER_OUT}"
 
 grep -Fxq "${EXPECTED_BIN_DIR}" "${GH_PATH}" || fail "GITHUB_PATH missing ${EXPECTED_BIN_DIR}"
 grep -Fxq "version=${VERSION}" "${GH_OUT}" || fail "GITHUB_OUTPUT missing version=${VERSION}"
+grep -Fxq "nex-version=${VERSION}" "${GH_OUT}" || fail "GITHUB_OUTPUT missing nex-version=${VERSION}"
 grep -Fxq "nex-path=${EXPECTED_NEX}" "${GH_OUT}" || fail "GITHUB_OUTPUT missing nex-path=${EXPECTED_NEX}"
 grep -Fxq "nexd-path=${EXPECTED_NEXD}" "${GH_OUT}" || fail "GITHUB_OUTPUT missing nexd-path=${EXPECTED_NEXD}"
+grep -Fxq "buildkit-cache-dir=${EXPECTED_CACHE_DIR}" "${GH_OUT}" || fail "GITHUB_OUTPUT missing buildkit-cache-dir=${EXPECTED_CACHE_DIR}"
+grep -Fxq "NEX_BUILDKIT_CACHE_DIR=${EXPECTED_CACHE_DIR}" "${GH_ENV}" || fail "GITHUB_ENV missing NEX_BUILDKIT_CACHE_DIR"
+grep -Fxq "NEX_NAMESPACE=ci" "${GH_ENV}" || fail "GITHUB_ENV missing NEX_NAMESPACE=ci"
 
-pass "Valid installation succeeded, nex --version='${NEX_VER_OUT}', GITHUB_PATH & GITHUB_OUTPUT verified"
+pass "Valid installation succeeded, nex --version='${NEX_VER_OUT}', GITHUB_PATH, GITHUB_OUTPUT & GITHUB_ENV verified"
 
 # 4. Tamper with checksums.txt and assert install.sh fails closed
 echo "==> Step 4: Verifying fail-closed behavior on tampered checksums.txt..."
@@ -293,5 +326,97 @@ if grep -q "github.com/ABDULS21985/nex" "${M_LOG}"; then
 fi
 
 pass "Missing release failed cleanly (exit ${M_RC}) with no vv/private fallback"
+
+# 8. Pinned SHA-256 verification (valid & mismatch fail-closed)
+echo "==> Step 8: Verifying PINNED_SHA256 valid pass and mismatch fail-closed..."
+PIN_CACHE="${WORK_DIR}/pin_cache"
+PIN_GH_OUT="${WORK_DIR}/pin_gh_out"
+mkdir -p "${PIN_CACHE}"
+: > "${PIN_GH_OUT}"
+
+RUNNER_TOOL_CACHE="${PIN_CACHE}" \
+RUNNER_TEMP="${RUNNER_TMP}" \
+GITHUB_OUTPUT="${PIN_GH_OUT}" \
+BASE_URL="http://127.0.0.1:${PORT}" \
+NEX_VERSION="v${VERSION}" \
+PINNED_SHA256="$(printf '%s' "${G_SHA256}" | tr '[:lower:]' '[:upper:]')" \
+VERIFY_CHECKSUM="false" \
+CACHE_BUILDKIT="false" \
+ADD_TO_PATH="false" \
+bash "${INSTALL_SH}" >/dev/null 2>&1
+
+[[ -x "${PIN_CACHE}/nex/${VERSION}/bin/nex" ]] || fail "Pinned SHA-256 valid install failed"
+grep -Fxq "buildkit-cache-dir=" "${PIN_GH_OUT}" || fail "Expected empty buildkit-cache-dir when CACHE_BUILDKIT=false"
+
+BAD_PIN_CACHE="${WORK_DIR}/bad_pin_cache"
+mkdir -p "${BAD_PIN_CACHE}"
+set +e
+RUNNER_TOOL_CACHE="${BAD_PIN_CACHE}" \
+BASE_URL="http://127.0.0.1:${PORT}" \
+NEX_VERSION="v${VERSION}" \
+PINNED_SHA256="1111111111111111111111111111111111111111111111111111111111111111" \
+ADD_TO_PATH="false" \
+bash "${INSTALL_SH}" >/dev/null 2>&1
+BAD_PIN_RC=$?
+set -e
+[[ "${BAD_PIN_RC}" -ne 0 ]] || fail "PINNED_SHA256 mismatch unexpectedly succeeded!"
+[[ ! -e "${BAD_PIN_CACHE}/nex/${VERSION}/bin/nex" ]] || fail "Binary installed despite PINNED_SHA256 mismatch!"
+
+pass "PINNED_SHA256 valid install passed, CACHE_BUILDKIT=false emitted empty dir, mismatch rejected (exit ${BAD_PIN_RC})"
+
+# 9. Cosign verification (valid bundle pass & tampered bundle fail-closed)
+echo "==> Step 9: Verifying Sigstore/Cosign verification with stub cosign..."
+FAKE_BIN="${WORK_DIR}/fake_bin"
+mkdir -p "${FAKE_BIN}"
+cat > "${FAKE_BIN}/cosign" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+bundle=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bundle) bundle="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ -n "${bundle}" ]] && grep -q "VALID_SIGSTORE_BUNDLE" "${bundle}"; then
+  exit 0
+fi
+echo "cosign: invalid signature bundle" >&2
+exit 1
+EOF
+chmod +x "${FAKE_BIN}/cosign"
+
+echo "VALID_SIGSTORE_BUNDLE" > "${SERVE_DIR}/v${VERSION}/${GORELEASER_ARCHIVE}.sigstore.json"
+COSIGN_CACHE="${WORK_DIR}/cosign_cache"
+mkdir -p "${COSIGN_CACHE}"
+PATH="${FAKE_BIN}:${PATH}" \
+RUNNER_TOOL_CACHE="${COSIGN_CACHE}" \
+RUNNER_TEMP="${RUNNER_TMP}" \
+BASE_URL="http://127.0.0.1:${PORT}" \
+NEX_VERSION="v${VERSION}" \
+VERIFY_CHECKSUM="true" \
+VERIFY_COSIGN="true" \
+ADD_TO_PATH="false" \
+bash "${INSTALL_SH}" >/dev/null 2>&1
+[[ -x "${COSIGN_CACHE}/nex/${VERSION}/bin/nex" ]] || fail "Valid Cosign bundle install failed"
+
+echo "TAMPERED_SIGSTORE_BUNDLE" > "${SERVE_DIR}/v${VERSION}/${GORELEASER_ARCHIVE}.sigstore.json"
+BAD_COSIGN_CACHE="${WORK_DIR}/bad_cosign_cache"
+mkdir -p "${BAD_COSIGN_CACHE}"
+set +e
+PATH="${FAKE_BIN}:${PATH}" \
+RUNNER_TOOL_CACHE="${BAD_COSIGN_CACHE}" \
+BASE_URL="http://127.0.0.1:${PORT}" \
+NEX_VERSION="v${VERSION}" \
+VERIFY_CHECKSUM="true" \
+VERIFY_COSIGN="true" \
+ADD_TO_PATH="false" \
+bash "${INSTALL_SH}" >/dev/null 2>&1
+BAD_COSIGN_RC=$?
+set -e
+[[ "${BAD_COSIGN_RC}" -ne 0 ]] || fail "Tampered Cosign bundle unexpectedly succeeded!"
+[[ ! -e "${BAD_COSIGN_CACHE}/nex/${VERSION}/bin/nex" ]] || fail "Binary installed despite invalid Cosign bundle!"
+
+pass "Cosign valid bundle passed and tampered bundle failed closed (exit ${BAD_COSIGN_RC})"
 echo ""
 echo "All setup-nex smoke tests passed!"
